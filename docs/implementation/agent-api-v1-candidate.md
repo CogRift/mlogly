@@ -32,7 +32,7 @@ All world-facing operations are marshalled onto the Mindustry application thread
 
 ## Runtime-derived command schema
 
-The provider enumerates native `LStatements` and mod parsers at runtime. Built-in statement descriptors are derived from the exact game classes and their exposed fields/defaults. Mod parsers without a public argument schema are advertised as discovered but schema-incomplete; they are not falsely represented as fully typed.
+The provider enumerates native `LStatements` and mod parsers at runtime. The public custom-parser registration extension is schema API v2 and validates a closed argument type catalog, positional arity/default consistency, enum values, numeric bounds, output type, normalized ADR-0014 effect metadata, safe-point/replay policy and optional cost-model provenance. Legacy registrations remain source-compatible but advertise effect/cost facts as unknown. Native commands without an authoritative versioned effect manifest are reported as unclassified rather than inferred.  Built-in statement descriptors are derived from the exact game classes and their exposed fields/defaults. Mod parsers without a public argument schema are advertised as discovered but schema-incomplete; they are not falsely represented as fully typed.
 
 Validation uses `LAssembler.read/assemble` from the running game. It does not use an IDE-maintained command table. Exact dynamic semantic validation that depends on a world, processor links, privilege or target state still needs dedicated validation cases.
 
@@ -62,3 +62,5 @@ Mindustry v160.5 does not expose a public per-instruction observer through the v
 - Compiler, RTOS, Worker orchestration, VFS/IDE and firmware pipeline.
 
 These are release blockers for the final ROADMAP exit; they are not hidden by capability advertising.
+
+The headless smoke test creates a dedicated native world fixture (Micro Processor, Logic Processor, Memory Cell and Memory Bank) only when MLOGLY_TEST_FIXTURES=1. It exercises real processor discovery/state/topology/variables/lifecycle, linked memory read/write and bounds/permission errors, optimistic object mutation, native assembler build and patch preview/commit, and sampled debug trace. The fixture command is not exposed as an Agent API operation.

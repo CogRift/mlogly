@@ -8,6 +8,7 @@ import arc.util.CommandHandler;
 import arc.util.Log;
 import com.cogrift.mlogly.agent.AgentHttpServer;
 import com.cogrift.mlogly.agent.AgentTraceBuffer;
+import com.cogrift.mlogly.testing.HeadlessTestFixtures;
 import com.cogrift.mlogly.ui.LogicEditorBridge;
 import mindustry.core.Version;
 import mindustry.game.EventType.ClientLoadEvent;
@@ -85,6 +86,23 @@ public final class MloglyAgentMod extends Mod {
 
     @Override
     public void registerServerCommands(CommandHandler handler) {
+        if ("1".equals(System.getenv("MLOGLY_TEST_FIXTURES"))) {
+            handler.register(
+                "mlogly-agent-test-fixture",
+                "Create a deterministic processor and memory fixture for the headless conformance test.",
+                args -> {
+                    try {
+                        HeadlessTestFixtures.Fixture fixture = HeadlessTestFixtures.createProcessorMemoryWorld();
+                        Log.info("[MLOGLY_TEST_FIXTURE] microProcessorId=@ memoryCellId=@ logicProcessorId=@ memoryBankId=@",
+                            fixture.microProcessorId(), fixture.memoryCellId(),
+                            fixture.logicProcessorId(), fixture.memoryBankId());
+                    } catch (RuntimeException failure) {
+                        Log.err("[MLOGLY_TEST_FIXTURE] creation failed: @", failure);
+                    }
+                }
+            );
+        }
+
         handler.register(
             "mlogly-agent-status",
             "Display Mlogly Agent provider status.",

@@ -132,7 +132,7 @@ Mods that already register an `LAssembler.customParsers` entry can register a ty
 
 ### Command validation
 
-`commands.validateCommand` validates against the active game/mod command registry, not an IDE-hardcoded table. A successful response includes `valid`, normalized operation/arguments, `effectClass` or `effectClasses[]`, `effectSchemaVersion`, estimated cost and required capabilities. Invalid responses identify `argIndex`, expected type and allowed values where applicable.
+`commands.validateCommand` validates against the active game/mod command registry, not an IDE-hardcoded table. A successful response includes valid, normalized operation/arguments, effectClass or effectClasses[], effectSchemaVersion, effectMetadataAvailable, safePointAfter, replayPolicy, cost-model provenance and required capabilities. The v2 mod parser schema API validates parameter types, defaults, enum membership, numeric literal bounds and effect metadata. validateCommand returns typedArgumentValidationComplete, argumentValidationComplete and argumentDiagnostics; expression-valued numeric arguments remain incomplete unless the mod's semantic validator resolves them. Unknown native command effects remain explicitly unclassified; the whole-program assembler instruction count is labelled as such and is not represented as a per-command cost. Invalid responses identify `argIndex`, expected type and allowed values where applicable.
 
 ### Versioning, transport and security
 
@@ -146,7 +146,7 @@ Mods that already register an `LAssembler.customParsers` entry can register a ty
 
 ### Memory and variables
 
-Read/write requests identify processor, logicalMemoryId or concrete link ID, kind and address index. Bounds come from provider schema (Cell 0–63, Bank 0–511 in the current baseline). Writes report observed old/new values where supported.
+Read/write requests identify processorId, either memoryId or linkName, and an address. The target must be an actual configured link of that processor; being on the same team and within link range is not sufficient. Bounds come from provider schema (Cell 0–63, Bank 0–511 in the current baseline). Writes report observed old/new values where supported.
 
 Variables use stable symbol/native name and processor target. Native Object results return typed descriptors/session-scoped object IDs, never raw pointers. Get/set reports unsupported variables, non-writable symbols and stale object IDs.
 
@@ -164,7 +164,7 @@ Stop terminates execution but does not imply clearing memory. Pause suspends acc
 
 ### Structured program patches
 
-`build.patchProgram` applies a bounded list of line edits to a processor program. Payload:
+`build.patchProgram` applies a bounded list of line edits to a processor program. Patch previews include `previewSource` so clients can inspect the complete resulting program before commit. Payload:
 
 - `processorId`, `expectedProgramRevision`
 - `edits[]` entries: `startLine` (0-based), `deleteLineCount`, `insertText`

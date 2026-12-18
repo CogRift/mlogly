@@ -55,6 +55,7 @@ mkfifo "$WORK/server.stdin"
   cd "$WORK"
   export TERM=dumb
   export MLOGLY_AGENT_PORT="$PORT"
+  export MLOGLY_TEST_FIXTURES=1
   exec java -jar "$SERVER_JAR"
 ) <"$WORK/server.stdin" >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
@@ -79,6 +80,27 @@ done
 [[ -n "$TOKEN_FILE" ]] || { cat "$WORK/server.log" >&2; echo "Agent token was not created" >&2; exit 1; }
 TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
 
+# Build a real world fixture before exercising the game-facing API.
+printf 'mlogly-agent-test-fixture\n' >&3
+FIXTURE_LINE=""
+for _ in $(seq 1 50); do
+  FIXTURE_LINE="$(grep -F '[MLOGLY_TEST_FIXTURE]' "$WORK/server.log" | tail -n 1 || true)"
+  if [[ -n "$FIXTURE_LINE" ]]; then break; fi
+  sleep 0.1
+done
+[[ -n "$FIXTURE_LINE" ]] || { cat "$WORK/server.log" >&2; echo "Mindustry processor/memory fixture was not created" >&2; exit 1; }
+read -r MICRO_ID CELL_ID LOGIC_ID BANK_ID < <(python3 - "$FIXTURE_LINE" <<'FIXTUREPY'
+import re, sys
+clean_line = re.sub(r'\x1b\[[0-9;]*m', '', sys.argv[1])
+fields = dict(re.findall(r'(microProcessorId|memoryCellId|logicProcessorId|memoryBankId)=(\d+)', clean_line))
+names = ("microProcessorId", "memoryCellId", "logicProcessorId", "memoryBankId")
+if set(fields) != set(names):
+    raise SystemExit(f"invalid fixture line: {sys.argv[1]}")
+print(*(fields[name] for name in names))
+FIXTUREPY
+)
+
+
 unauthorized="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 3 "$BASE_URL/health")"
 [[ "$unauthorized" == "401" ]] || { echo "Unauthenticated health probe returned HTTP $unauthorized, expected 401" >&2; exit 1; }
 
@@ -93,6 +115,9 @@ agent_post() {
     -H "Content-Type: application/json" \
     --data-binary "$request"
 }
+
+MLOGLY_AGENT_URL="$AGENT_URL" MLOGLY_TOKEN="$TOKEN" \
+  python3 "$ROOT/scripts/headless-world-smoke.py" "$MICRO_ID" "$CELL_ID" "$LOGIC_ID" "$BANK_ID"
 
 ping="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000001","op":"core.ping","payload":{},"meta":{}}')"
 capabilities="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000002","op":"core.getCapabilities","payload":{},"meta":{}}')"
@@ -281,6 +306,8 @@ assert caps["status"] == "ok" and "processors" in caps["payload"]["namespaces"],
 assert "build.patchProgram" in caps["payload"]["namespaces"]["build"], caps
 assert "objects.getSchema" in caps["payload"]["namespaces"]["objects"], caps
 assert caps["payload"]["objectSchemaRevisions"]["building"].startswith("mindustry-160.5"), caps
+assert caps["payload"]["modCommandSchemaApiVersion"] == 2, caps
+assert caps["payload"]["effectSchemaVersion"] == 1, caps
 assert caps["payload"]["operationJournal"]["durable"] is True, caps
 assert caps["payload"]["operationJournal"]["healthy"] is True, caps
 assert caps["payload"]["traceHistory"]["durable"] is True, caps
@@ -313,7 +340,7 @@ assert validation["payload"]["instructionCount"] == 1, validation
 assert validation["payload"]["effectClass"] == "unclassified", validation
 assert invalid_validation["payload"]["valid"] is False, invalid_validation
 assert isinstance(processors["payload"]["processors"], list), processors
-assert processors["payload"]["total"] >= 0, processors
+assert processors["payload"]["total"] == 2, processors
 assert trace["payload"]["coverage"] == "sampled", trace
 assert trace["payload"]["samplingMode"] == "application-update", trace
 assert missing_idempotency["error"]["code"] == "MISSING_IDEMPOTENCY_KEY", missing_idempotency
@@ -380,6 +407,7 @@ mkfifo "$WORK/server-restart.stdin"
   cd "$WORK"
   export TERM=dumb
   export MLOGLY_AGENT_PORT="$PORT"
+  export MLOGLY_TEST_FIXTURES=1
   exec java -jar "$SERVER_JAR"
 ) <"$WORK/server-restart.stdin" >"$WORK/server-restart.log" 2>&1 &
 SERVER_PID=$!
@@ -401,11 +429,14 @@ done
 
 restart_replay="$(agent_post "$schematic_import_request")"
 restart_operation_status="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000021","op":"core.getOperationStatus","payload":{"idempotencyKey":"smoke-schematic-import-1"},"meta":{}}')"
+memory_write_replay_request="$(python3 -c 'import json,sys; print(json.dumps({"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000023","op":"memory.writeCell","payload":{"processorId":int(sys.argv[1]),"memoryId":int(sys.argv[2]),"address":7,"value":42.5},"meta":{"idempotencyKey":"world-smoke-cell-write-1"}}))' "$MICRO_ID" "$CELL_ID")"
+memory_write_replay="$(agent_post "$memory_write_replay_request")"
+memory_write_operation_status="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000024","op":"core.getOperationStatus","payload":{"idempotencyKey":"world-smoke-cell-write-1"},"meta":{}}')"
 restart_capabilities="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000022","op":"core.getCapabilities","payload":{},"meta":{}}')"
-python3 - "$restart_replay" "$restart_operation_status" "$restart_capabilities" <<'PY'
+python3 - "$restart_replay" "$restart_operation_status" "$restart_capabilities" "$memory_write_replay" "$memory_write_operation_status" <<'PY'
 import json
 import sys
-replay, operation_status, capabilities = map(json.loads, sys.argv[1:])
+replay, operation_status, capabilities, memory_replay, memory_operation_status = map(json.loads, sys.argv[1:])
 assert replay["status"] == "ok", replay
 assert replay["payload"]["committed"] is True, replay
 assert replay["payload"]["libraryFile"].endswith(".msch"), replay
@@ -417,7 +448,11 @@ assert capabilities["payload"]["operationJournal"]["durable"] is True, capabilit
 assert capabilities["payload"]["operationJournal"]["healthy"] is True, capabilities
 assert capabilities["payload"]["traceHistory"]["durable"] is True, capabilities
 assert capabilities["payload"]["traceHistory"]["healthy"] is True, capabilities
-print("Mindustry restart: durable operation replay and trace-history bootstrap OK")
+assert memory_replay["status"] == "ok" and memory_replay["payload"]["newValue"] == 42.5, memory_replay
+assert memory_operation_status["status"] == "ok", memory_operation_status
+assert memory_operation_status["payload"]["operation"]["state"] == "COMPLETED", memory_operation_status
+assert memory_operation_status["payload"]["operation"]["payload"]["newValue"] == 42.5, memory_operation_status
+print("Mindustry restart: durable schematic and memory mutation replay plus trace-history bootstrap OK")
 PY
 
 printf 'mlogly-agent-status\nexit\n' >&3

@@ -1,6 +1,6 @@
 # ADR-0015: Namespaced Agent API v1 wire contract
 
-**Status: PROPOSED. Not accepted and not implemented.**
+**Status: PROPOSED. Candidate implementation exists; owner acceptance is pending.**
 
 ## Context
 
@@ -26,7 +26,7 @@ The IDE must integrate with a game-side Agent through a stable protocol while tr
 
 ## Current verification coverage
 
-The game-side provider now publishes request, response and WebSocket event JSON Schemas under `src/main/resources/agent-api/v1`. Unit tests exercise valid and invalid envelopes; separate tests cover capability discovery revisions, duplicate/idempotent mutations, ambiguous timeout/retry, durable restart recovery, trace gaps and slow-client backpressure. The official Mindustry 160.5 headless test covers HTTP/WS authentication, Origin rejection, subscribe/unsubscribe, native schematic exchange and a second-process idempotency replay. This evidence is not itself an ADR acceptance decision; all gate rows below must still be reviewed as a whole before changing status to ACCEPTED.
+The game-side provider now publishes request, response and WebSocket event JSON Schemas under `src/main/resources/agent-api/v1`. Unit tests exercise valid and invalid envelopes; separate tests cover capability discovery revisions, custom parser schema API v2 type/effect/cost validation, duplicate/idempotent mutations, ambiguous timeout/retry, durable restart recovery, trace gaps and slow-client backpressure. The official Mindustry 160.5 headless test covers a constructed live world with two processor types, linked memory cell/bank operations, variable/lifecycle/object mutations, native build/patch preview+commit and debug trace, as well as HTTP/WS authentication, Origin rejection, subscribe/unsubscribe, native schematic exchange and a second-process idempotency replay. This evidence is not itself an ADR acceptance decision; all gate rows below must still be reviewed as a whole before changing status to ACCEPTED.
 
 ## Acceptance gate
 

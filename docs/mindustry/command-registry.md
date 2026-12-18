@@ -24,7 +24,9 @@ A mod that registers a parser in `LAssembler.customParsers` can publish its meta
 
 Each descriptor provides a stable lower-case `commandId`, owning `sourceModId`, native `syntaxKey`, display/category, min/max arity, ordered argument descriptors, required processor capabilities, schema revision, validator revision and an optional semantic validator. Argument descriptors carry stable names, parameter types, requiredness/default, enum values, numeric bounds and descriptions. Registration rejects duplicate IDs, invalid arity, invalid names, inconsistent defaults and invalid bounds.
 
-The optional validator receives the original source plus a processor validation context (processor ID/kind and privilege). It returns machine-readable diagnostics. Capability mismatches and validator diagnostics make `validateCommand.valid=false`. When the schema is present but no semantic validator is registered, the provider explicitly returns `semanticValidationComplete=false`; native parser acceptance alone must not be mistaken for full semantic validation.
+During validateCommand, the provider also reads the parsed statement's declared public argument fields and checks enum membership, primitive types and numeric literal bounds. Non-literal expressions remain explicitly incomplete until a semantic validator can resolve them; argumentDiagnostics and argumentValidationComplete expose that distinction. A custom schema that references a missing statement field is rejected. The optional validator receives the original source plus a processor validation context (processor ID/kind and privilege). It returns machine-readable diagnostics. Capability mismatches and validator diagnostics make `validateCommand.valid=false`. When the schema is present but no semantic validator is registered, the provider explicitly returns `semanticValidationComplete=false`; native parser acceptance alone must not be mistaken for full semantic validation.
+
+The v2 extension API also requires an explicit effect contract for custom commands: a non-empty subset of the closed ADR-0014 effect taxonomy, safePointAfter, replayPolicy, and an optional versioned instruction cost model. Unknown effect/cost facts remain unknown; they are never inferred from command names. Argument types are validated against a closed parameter-type catalog, including enum defaults and numeric bounds. The legacy registration constructor remains source-compatible but advertises effect and cost metadata as unknown.
 
 A command parser with no registered descriptor remains `schemaAvailable=false` and `schemaComplete=false`. It is never upgraded to a complete schema by guessing from source text.
 
@@ -40,7 +42,11 @@ CommandSchemaRegistry.register(new CommandSchemaRegistry.Descriptor(
         new CommandSchemaRegistry.Argument("mode", "enum", false, "safe",
             List.of("safe", "fast"), null, null, "Build strategy")
     ),
-    List.of("logic-processor"), "example-build-v1", "example-validator-v1",
+    List.of("logic-processor"), "example-build-v1", "example-validator-v1", "void",
+    new CommandSchemaRegistry.EffectMetadata(
+        List.of("nonIdempotentWrite"), "afterCommit", "unsafe",
+        new CommandSchemaRegistry.CostModel("example-cost-v1", 1, "estimated")
+    ),
     (source, context) -> List.of()
 ));
 ```

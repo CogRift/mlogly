@@ -1,6 +1,6 @@
 # ADR-0014: Declarative effect manifests and safe-point join algebra
 
-**Status: PROPOSED. Not accepted and not implemented.**
+**Status: PROPOSED. Compiler-side manifest/effect pipeline is not yet implemented.**
 
 ## Context
 

@@ -301,7 +301,8 @@ public final class AgentApiV1 {
             "supportedVersions", List.of(API_VERSION),
             "namespaces", namespaces,
             "objectSchemaRevisions", ObjectPropertyCatalog.revisions(),
-            "modCommandSchemaApiVersion", 1,
+            "modCommandSchemaApiVersion", CommandSchemaRegistry.API_VERSION,
+            "effectSchemaVersion", CommandSchemaRegistry.EFFECT_SCHEMA_VERSION,
             "transports", webSocketUrl == null ? List.of("http-json") : List.of("http-json", "websocket"),
             "limits", AgentJson.object(
                 "maxRequestBytes", 1_048_576,
@@ -759,8 +760,14 @@ public final class AgentApiV1 {
         validation.put("command", command);
         validation.put("effectClass", "unclassified");
         validation.put("effectClasses", List.of("unclassified"));
-        validation.put("effectSchemaVersion", "mindustry-v160.5-unclassified");
+        validation.put("effectSchemaVersion", CommandSchemaRegistry.EFFECT_SCHEMA_VERSION);
+        validation.put("effectMetadataAvailable", false);
+        validation.put("safePointAfter", "unknown");
+        validation.put("replayPolicy", "unknown");
+        validation.put("costModel", AgentJson.object(
+            "available", false, "scope", "whole-program", "instructionCount", validation.get("instructionCount")));
         validation.put("estimatedCost", validation.get("instructionCount"));
+        validation.put("estimatedCostScope", "whole-program");
         List<String> requiredCapabilities = privileged ? List.of("privileged-processor") : List.of("logic-processor");
         validation.put("requiredCapabilities", requiredCapabilities);
         if (command != null && "active-mod-parser".equals(command.get("source"))) {
@@ -779,8 +786,37 @@ public final class AgentApiV1 {
                 validation.put("semanticValidatorAvailable", semantic.validatorAvailable());
                 validation.put("semanticValidationComplete", semantic.validatorAvailable());
                 validation.put("semanticDiagnostics", semantic.diagnostics());
+                CommandSchemaRegistry.ArgumentValidation typedArguments;
+                if (((Number) validation.getOrDefault("statementCount", 0)).intValue() == 1) {
+                    arc.struct.Seq<LStatement> parsed = LAssembler.read(code, privileged);
+                    typedArguments = parsed.size == 1
+                        ? CommandSchemaRegistry.validateArguments(commandId, parsed.first())
+                        : new CommandSchemaRegistry.ArgumentValidation(false, List.of());
+                } else {
+                    typedArguments = new CommandSchemaRegistry.ArgumentValidation(false, List.of(
+                        AgentJson.object("code", "SINGLE_COMMAND_REQUIRED",
+                            "message", "Typed command validation accepts exactly one statement")));
+                }
+                validation.put("typedArgumentValidationComplete", typedArguments.complete());
+                validation.put("argumentValidationComplete",
+                    typedArguments.complete() || (semantic.validatorAvailable() && typedArguments.diagnostics().isEmpty()));
+                validation.put("argumentDiagnostics", typedArguments.diagnostics());
+                if (!typedArguments.diagnostics().isEmpty()) validation.put("valid", false);
                 validation.put("requiredCapabilitiesKnown", true);
                 validation.put("requiredCapabilities", requiredCapabilities);
+                boolean effectMetadataAvailable = Boolean.TRUE.equals(command.get("effectMetadataAvailable"));
+                validation.put("effectMetadataAvailable", effectMetadataAvailable);
+                if (effectMetadataAvailable) {
+                    @SuppressWarnings("unchecked")
+                    List<String> effects = (List<String>) command.getOrDefault("effectClasses", List.of());
+                    validation.put("effectClasses", effects);
+                    validation.put("effectClass", effects.size() == 1 ? effects.get(0) : "composite");
+                    validation.put("safePointAfter", command.get("safePointAfter"));
+                    validation.put("replayPolicy", command.get("replayPolicy"));
+                    validation.put("costModel", command.get("costModel"));
+                    validation.put("effectSchemaVersion", command.get("effectSchemaVersion"));
+                }
+                validation.put("outputType", command.getOrDefault("outputType", "unknown"));
                 if (!semantic.diagnostics().isEmpty()) validation.put("valid", false);
             } else {
                 validation.put("semanticValidatorAvailable", false);
@@ -910,7 +946,10 @@ public final class AgentApiV1 {
         if (!(target instanceof MemoryBlock.MemoryBuild memory)) {
             throw new ApiException("MEMORY_NOT_FOUND", "The selected link/ID is not a valid memory block", 404, false);
         }
-        if (!processor.validLink(memory)) throw new ApiException("LINK_NOT_AVAILABLE", "The memory block is not a valid link for this processor", 403, false);
+        if (!processor.validLink(memory) || !hasConfiguredMemoryLink(processor, memory)) {
+            throw new ApiException("LINK_NOT_AVAILABLE",
+                "The memory block is not linked to this processor", 403, false);
+        }
 
         int capacity = ((MemoryBlock) memory.block).memoryCapacity;
         if (capacity != expectedCapacity) {
@@ -921,6 +960,14 @@ public final class AgentApiV1 {
             throw new ApiException("PERMISSION_DENIED", "The processor cannot access this memory block", 403, false);
         }
         return memory;
+    }
+
+    private static boolean hasConfiguredMemoryLink(LogicBlock.LogicBuild processor, MemoryBlock.MemoryBuild memory) {
+        for (LogicBlock.LogicLink link : processor.links) {
+            if (!link.valid || link.x != memory.tileX() || link.y != memory.tileY()) continue;
+            if (link.lastBuild == null || link.lastBuild == memory) return true;
+        }
+        return false;
     }
 
     private Map<String, Object> objectState(Map<String, Object> payload) {
@@ -1060,7 +1107,17 @@ public final class AgentApiV1 {
                 if (building.id == id && building.isValid()) result[0] = building;
             });
         }
-        return result[0];
+        if (result[0] != null) return result[0];
+
+        // Non-updating blocks (notably memory cells/banks) may not be members of Groups.build.
+        // Resolve them from the authoritative tile grid instead of treating them as absent.
+        if (Vars.world != null && Vars.world.tiles != null) {
+            for (mindustry.world.Tile tile : Vars.world.tiles) {
+                Building building = tile == null ? null : tile.build;
+                if (building != null && building.id == id && building.isValid()) return building;
+            }
+        }
+        return null;
     }
 
     private Map<String, Object> createDebugSession() {
@@ -1177,6 +1234,7 @@ public final class AgentApiV1 {
                 "processorId", processor.id,
                 "previousProgramRevision", currentRevision,
                 "programRevision", sha256(patch.source()),
+                "previewSource", commit ? null : patch.source(),
                 "originalLineCount", patch.originalLineCount(),
                 "resultingLineCount", patch.resultingLineCount(),
                 "insertedLineCount", patch.insertedLineCount(),
@@ -1197,6 +1255,7 @@ public final class AgentApiV1 {
             "processorId", processor.id,
             "previousProgramRevision", currentRevision,
             "programRevision", sha256(finalCode),
+            "previewSource", commit ? null : patch.source(),
             "originalLineCount", patch.originalLineCount(),
             "resultingLineCount", patch.resultingLineCount(),
             "insertedLineCount", patch.insertedLineCount(),
