@@ -1,8 +1,8 @@
 name: mlogly-agent
 displayName: Mlogly Agent
 author: CogRift
-description: Local game-side provider bootstrap for Mlogly. Does not modify the built-in Logic Editor.
-version: "0.2.0"
+description: Mlogly game-side Agent API provider with native schematic exchange and a lightweight built-in Logic Editor bridge.
+version: "0.3.0"
 minGameVersion: "160.5"
 main: com.cogrift.mlogly.MloglyAgentMod
 java: true

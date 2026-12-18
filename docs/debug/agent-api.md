@@ -85,9 +85,10 @@ Event sequence is monotonically increasing within its stream/subscription. A seq
 | `processors` | `list`, `getState`, `getVars`, `setVar`, `pause`, `resume`, `restart`, `stop` | `step`, `trace`, `getInstructionCount` |
 | `commands` | `listCommands`, `getCommandArgs`, `validateCommand` | `subscribeCommandChanges`, `unsubscribeCommandChanges` |
 | `memory` | `readCell`, `writeCell`, `readBank`, `writeBank` | `bulkRead`, `bulkWrite`, `watchMemory`, `unwatchMemory` |
-| `objects` | `getState`, `setState` for provider-exposed fields | property discovery and revision inspection |
+| `objects` | `getState`, `getSchema`, `setState` for provider-exposed fields | property subscriptions and revision inspection |
 | `debug` | `createSession`, `getState`, `getTrace` | `subscribeTrace`, `unsubscribeTrace`, `setBreakpoint` |
-| `build` | `buildBlock` | `destroyBlock`, `buildProgram`, `patchProgram` |
+| `build` | `buildBlock`, `patchProgram` | `destroyBlock`, `buildProgram`, `patchProgram` |
+| `schematics` | `inspectBase64`, `importBase64`, `exportBase64` | selection preview, batch import/export |
 
 Namespace-qualified operation IDs use `<namespace>.<operation>`, for example `commands.validateCommand` or `memory.readCell`. The table defines namespaces and operation families; the versioned API registry supplies exact payload schemas and permission requirements.
 
@@ -108,6 +109,9 @@ The Agent API does not impose a separate wall-clock source or a target-specific 
 
 ### Idempotency, timeouts and retry
 
+The mutation journal persists in the mod config directory. It is bounded to 1,024 entries / 8 MiB with a five-minute retention window. Each mutation reservation is atomically saved before dispatch. Completed and failed operations survive provider restarts; any entry recovered in RUNNING state becomes ABORTED with `PROVIDER_RESTARTED` and is never executed again. A corrupt journal fails startup closed. Debug sessions remain ephemeral and must be recreated after restart.
+
+
 - `meta.idempotencyKey` is mandatory for every mutating operation: memory writes, variable/object writes, processor lifecycle changes, build/destroy/patch and runtime state transitions.
 - Provider stores completed write outcomes for at least the advertised `idempotencyTtlMs`; a duplicate key returns the original outcome and does not execute the mutation twice within that retention period.
 - Read operations are naturally idempotent; a key is optional.
@@ -121,6 +125,10 @@ The Agent API does not impose a separate wall-clock source or a target-specific 
 - On a sequence gap, client requests retained trace/event history. If retention has expired, the server reports the exact gap and earliest retained sequence/snapshot.
 - Server backpressure returns `BACKPRESSURE`, `retryable=true` and `details.retryAfterMs`; client respects that delay.
 - Rate limits return `RATE_LIMITED` with a retry hint.
+
+### Mod command schema extension
+
+Mods that already register an `LAssembler.customParsers` entry can register a typed descriptor with `CommandSchemaRegistry`. Descriptors include stable syntax identity, owner, category, argument types/defaults/enums/ranges, arity, processor capabilities, schema revision and an optional semantic validator. Parser registration remains owned by the originating mod. A parser with no descriptor remains schema-incomplete. If its descriptor omits a semantic validator, `validateCommand` reports `semanticValidationComplete=false`; native parser acceptance does not claim semantic completeness.
 
 ### Command validation
 
@@ -142,6 +150,10 @@ Read/write requests identify processor, logicalMemoryId or concrete link ID, kin
 
 Variables use stable symbol/native name and processor target. Native Object results return typed descriptors/session-scoped object IDs, never raw pointers. Get/set reports unsupported variables, non-writable symbols and stale object IDs.
 
+### Object property schemas
+
+`objects.getSchema` accepts `objectType` (`building` or `unit`) or a live `objectId`. `objects.getState` returns the same versioned `schemaRevision` plus a `properties[]` list with typed values and explicit `readable`/`writable` flags. The allow-list is pinned to Mindustry 160.5 and its revisions are advertised under `objectSchemaRevisions` in capabilities. Building exposes identity, block, tile, team and health fields plus writable `enabled`; Unit exposes identity, type, world position, team, health and rotation as read-only fields. Unknown native internals are never exposed through reflection. A field not explicitly marked writable is rejected even if the underlying Java object happens to have a public field.
+
 ### Object state
 
 Object operations declare object identity, field/property and expected revision. Only provider-exposed writable properties may be modified. Stale revision and invalid field return structured errors.
@@ -150,10 +162,35 @@ Object operations declare object identity, field/property and expected revision.
 
 Stop terminates execution but does not imply clearing memory. Pause suspends according to game-side capability; restart follows actual game semantics. API reports observed status only after game confirms it.
 
+### Structured program patches
+
+`build.patchProgram` applies a bounded list of line edits to a processor program. Payload:
+
+- `processorId`, `expectedProgramRevision`
+- `edits[]` entries: `startLine` (0-based), `deleteLineCount`, `insertText`
+- optional `commit` (defaults to `false`)
+
+Edits are interpreted against the original source, must be non-overlapping and have unique insertion points, and are applied bottom-up. The patcher preserves the source newline convention and final-newline bit. The resulting source is reassembled with Mindustry's active processor privilege level. Preview never changes processor state; `commit=true` requires an idempotency key and performs optimistic revision checking. Limits: 256 edits, 10,000 lines and the provider's 100,000-character source ceiling.
+
 ### Build block/program
 
 Accepts a validated structured block/program representation and target processor. Result includes accepted/rejected, generated/normalized MLOG if available, required links, instruction count and diagnostics. **OPEN:** whether “build block” replaces full processor program or updates a bounded structure; destructive replacement semantics must not be assumed.
 
+### Mindustry schematic Base64
+
+Schematic operations use Mindustry's native `.msch` codec, not a Mlogly-specific container:
+
+- `schematics.inspectBase64`: validates and decodes `payload.base64`, returning name, description, dimensions, tile count, block counts and SHA-256. It never writes to the schematic library.
+- `schematics.importBase64`: accepts `base64`, optional `name`, and optional `commit` (default `false`). Preview is read-only. `commit=true` persists the native `.msch` file; it is a mutation and requires `meta.idempotencyKey`. Headless servers write atomically into Mindustry's configured schematic directory so the client can load it later.
+- `schematics.exportBase64`: accepts either inclusive world-selection coordinates `x`, `y`, `x2`, `y2`, or a plain `libraryFile` filename ending in `.msch`; it returns native Base64 plus metadata and hash. Coordinates, selection dimensions and library path resolution are bounded before scanning or reading.
+
+Provider limits are advertised through `core.getCapabilities`: 950,000 Base64 characters, at most 16 MiB of decompressed data, at most 128×128 imported dimensions / 16,384 tiles, and Mindustry's active `maxSchematicSize` (64 on the pinned 160.5 target) for world exports. Invalid alphabets, magic headers, unsupported format versions, oversized payloads, and malformed native schematics fail before persistence. The native Mindustry `Schematics.readBase64` / `writeBase64` methods remain authoritative for binary decoding and encoding.
+
 ### Trace schema
 
 sequence, processorId, taskId, taskInstanceId/threadId, segmentId, programCounter/instructionIndex, tick/timestamp, commandId, eventType and optional memory/variable/object refs. Trace storage is bounded by an explicit user retention policy; dropped spans and backpressure are visible.
+
+
+### Durable sampled trace history
+
+The sampled event ring is persisted to `trace-history.json` in the mod config directory (5,000 events / 4 MiB), with atomic replacement and 250 ms background flushes. Sequence numbers continue across provider restarts; each event carries `providerInstanceId` so clients can identify the runtime generation. Abrupt termination may lose up to roughly one flush interval of recent samples. Debug sessions and live WebSocket subscriptions still expire on restart and must be recreated.

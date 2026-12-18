@@ -18,6 +18,35 @@ Stable command ID and native syntax/serialization key; display name/category; mi
 
 Runtime variable types remain distinct from parameter-only types such as BuildingType, UnitType, Senseable, Target, Op and Comp.
 
+## Mod parser schema registration
+
+A mod that registers a parser in `LAssembler.customParsers` can publish its metadata through the public `com.cogrift.mlogly.agent.CommandSchemaRegistry` extension point. The registry does not register parsers or change their runtime behavior; it only binds typed metadata to an already active parser.
+
+Each descriptor provides a stable lower-case `commandId`, owning `sourceModId`, native `syntaxKey`, display/category, min/max arity, ordered argument descriptors, required processor capabilities, schema revision, validator revision and an optional semantic validator. Argument descriptors carry stable names, parameter types, requiredness/default, enum values, numeric bounds and descriptions. Registration rejects duplicate IDs, invalid arity, invalid names, inconsistent defaults and invalid bounds.
+
+The optional validator receives the original source plus a processor validation context (processor ID/kind and privilege). It returns machine-readable diagnostics. Capability mismatches and validator diagnostics make `validateCommand.valid=false`. When the schema is present but no semantic validator is registered, the provider explicitly returns `semanticValidationComplete=false`; native parser acceptance alone must not be mistaken for full semantic validation.
+
+A command parser with no registered descriptor remains `schemaAvailable=false` and `schemaComplete=false`. It is never upgraded to a complete schema by guessing from source text.
+
+Example registration (call after the mod has registered its matching custom parser):
+
+```java
+CommandSchemaRegistry.register(new CommandSchemaRegistry.Descriptor(
+    "example_build", "example-mod", "example-build", "Example build", "construction",
+    1, 2,
+    List.of(
+        new CommandSchemaRegistry.Argument("target", "building", true, null,
+            List.of(), null, null, "Target building"),
+        new CommandSchemaRegistry.Argument("mode", "enum", false, "safe",
+            List.of("safe", "fast"), null, null, "Build strategy")
+    ),
+    List.of("logic-processor"), "example-build-v1", "example-validator-v1",
+    (source, context) -> List.of()
+));
+```
+
+The example validator is intentionally minimal; production mods should return diagnostics for world-dependent rules and unregister or replace their descriptor when their parser/schema version changes.
+
 ## Validation
 
 1. Command identity and syntax.

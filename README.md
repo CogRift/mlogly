@@ -4,7 +4,7 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 
 ## Статус
 
-**Архитектура и game-side provider в разработке.** Ветка `feat/agent-api-v1-provider` содержит реализацию-кандидат Agent API v1 для Mindustry 160.5. Это ещё не готовый релиз: ADR-0015 остаётся PROPOSED; session/idempotency state пока не переживают рестарт, object/build surface остаётся ограниченным, встроенный Logic Editor bridge не завершён. IDE, compiler и RTOS также не реализованы.
+**Game-side provider в разработке.** Ветка `feat/schematic-base64` расширяет Agent API v1 для Mindustry 160.5: нативный Base64 обмен схемами, preview-first line patches, versioned Building/Unit property schemas, in-editor Logic Editor bridge и durable idempotency journal. Это всё ещё не финальный Mlogly release: debug sessions и sampled trace runtime-scoped; durable event replay, полная object/property карта, структурный AST, полноценная синхронизация IDE, compiler и RTOS остаются незавершёнными. ADR-0015 остаётся PROPOSED.
 
 Метки решений: **ACCEPTED** — подтверждено владельцем проекта; **PROPOSED** — архитектурная рекомендация; **OPEN** — требуется решение или проверка; **DEFERRED** — сознательно отложено.
 
@@ -73,7 +73,7 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 
 ## Current game-side provider
 
-The game-side mod targets **Mindustry v8 build 160.5** and **Java 17**. Current development branch version: **0.2.0**. The built-in Logic Editor remains unchanged.
+The game-side mod targets **Mindustry v8 build 160.5** and **Java 17**. Current development branch version: **0.3.0**. The mod adds a non-invasive Mlogly panel to the built-in Logic Editor; it validates the current buffer with Mindustry's assembler and copies code/API endpoint, but does not execute programs or replace the editor document model.
 
 ### Native Arch build
 
@@ -93,6 +93,6 @@ The build downloads the official v160.5 API/server JARs, verifies SHA-256, compi
 - `POST /api/v1/agent`
 - `ws://127.0.0.1:<ephemeral-port>/api/v1/events` (порт публикуется через bootstrap capabilities)
 
-Agent API v1 candidate currently covers core, processors, live command discovery/validation, memory, supported objects, sampled debug trace, WebSocket trace/state subscriptions and guarded source upload. Both transports bind only to `127.0.0.1`; HTTP requires Bearer authentication and WebSocket authentication uses a dedicated subprotocol, never a URL token. Browser origins are restricted to loopback and JSON request bodies are capped at 1 MiB. Mutations require an idempotency key. Program updates require explicit commit plus expected revision.
+Agent API v1 currently covers core, processors, live command discovery/validation, memory, versioned Building/Unit object properties, sampled debug trace, bounded WebSocket trace/state subscriptions, guarded source upload and structured line patching. The schematic namespace inspects, imports and exports native Mindustry .msch Base64; imports are preview-first. Mutating operations use an atomically persisted idempotency journal with restart recovery. Both transports bind only to `127.0.0.1`; HTTP requires Bearer authentication and WebSocket authentication uses a dedicated subprotocol, never a URL token. Browser origins are restricted to loopback and JSON request bodies are capped at 1 MiB. Mutations require an idempotency key. Program updates require explicit commit plus expected revision.
 
-The live headless test runs the actual Mindustry v160.5 server and exercises HTTP and WebSocket authentication, subscriptions, API discovery and MLOG validation. See [the candidate contract and precise gaps](docs/implementation/agent-api-v1-candidate.md); do not treat this candidate as the completed final mod or full IDE/compiler/RTOS release.
+The live headless test runs the actual Mindustry v160.5 server and exercises HTTP and WebSocket authentication, subscriptions, API discovery, MLOG validation, native schematic export/import/re-export, persistent operation-journal status and durable sampled-trace configuration. See [the candidate contract and precise gaps](docs/implementation/agent-api-v1-candidate.md); do not treat this candidate as the completed final mod or full IDE/compiler/RTOS release.

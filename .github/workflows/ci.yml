@@ -36,15 +36,15 @@ jobs:
         run: ./gradlew --no-daemon clean test jar headlessSmoke
       - name: Write artifact checksum
         if: success()
-        run: sha256sum build/libs/mlogly-agent-0.2.0.jar > build/libs/mlogly-agent-0.2.0.jar.sha256
+        run: sha256sum build/libs/mlogly-agent-0.3.0.jar > build/libs/mlogly-agent-0.3.0.jar.sha256
       - name: Upload tested mod artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: mlogly-agent-0.2.0-mindustry-160.5
+          name: mlogly-agent-0.3.0-mindustry-160.5
           path: |
-            build/libs/mlogly-agent-0.2.0.jar
-            build/libs/mlogly-agent-0.2.0.jar.sha256
+            build/libs/mlogly-agent-0.3.0.jar
+            build/libs/mlogly-agent-0.3.0.jar.sha256
           if-no-files-found: error
           retention-days: 30
       - name: Upload headless server log on failure

@@ -2,12 +2,15 @@ package com.cogrift.mlogly;
 
 import arc.ApplicationListener;
 import arc.Core;
+import arc.Events;
 import arc.files.Fi;
 import arc.util.CommandHandler;
 import arc.util.Log;
 import com.cogrift.mlogly.agent.AgentHttpServer;
 import com.cogrift.mlogly.agent.AgentTraceBuffer;
+import com.cogrift.mlogly.ui.LogicEditorBridge;
 import mindustry.core.Version;
+import mindustry.game.EventType.ClientLoadEvent;
 import mindustry.mod.Mod;
 
 import java.io.IOException;
@@ -39,13 +42,21 @@ public final class MloglyAgentMod extends Mod {
             return;
         }
 
+        Events.on(ClientLoadEvent.class, event -> LogicEditorBridge.install(
+            () -> state,
+            () -> agentServer == null ? "" : agentServer.agentApiUrl()
+        ));
+
         try {
             int port = configuredPort();
             Fi tokenFile = getConfigFolder().child("agent.token");
             String token = AgentTokenStore.loadOrCreate(Path.of(tokenFile.absolutePath()));
 
-            traceBuffer = new AgentTraceBuffer();
-            agentServer = new AgentHttpServer(port, token, identity, traceBuffer);
+            Fi traceHistory = getConfigFolder().child("trace-history.json");
+            traceBuffer = new AgentTraceBuffer(Path.of(traceHistory.absolutePath()));
+            Fi operationJournal = getConfigFolder().child("operation-journal.json");
+            agentServer = new AgentHttpServer(port, token, identity, traceBuffer,
+                Path.of(operationJournal.absolutePath()));
             agentServer.start();
             boundPort = agentServer.port();
             state = "ready";
@@ -108,6 +119,10 @@ public final class MloglyAgentMod extends Mod {
         if (agentServer != null) {
             agentServer.close();
             agentServer = null;
+        }
+        if (traceBuffer != null) {
+            traceBuffer.close();
+            traceBuffer = null;
         }
     }
 }

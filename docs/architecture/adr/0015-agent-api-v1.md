@@ -24,6 +24,10 @@ The IDE must integrate with a game-side Agent through a stable protocol while tr
 - Cost: sequence retention and backpressure require bounded server resources.
 - Benefit: live trace/state streams can reconnect without silently losing events.
 
+## Current verification coverage
+
+The game-side provider now publishes request, response and WebSocket event JSON Schemas under `src/main/resources/agent-api/v1`. Unit tests exercise valid and invalid envelopes; separate tests cover capability discovery revisions, duplicate/idempotent mutations, ambiguous timeout/retry, durable restart recovery, trace gaps and slow-client backpressure. The official Mindustry 160.5 headless test covers HTTP/WS authentication, Origin rejection, subscribe/unsubscribe, native schematic exchange and a second-process idempotency replay. This evidence is not itself an ADR acceptance decision; all gate rows below must still be reviewed as a whole before changing status to ACCEPTED.
+
 ## Acceptance gate
 
 Require JSON schema tests, capability discovery compatibility tests, idempotency/retry tests, timeout ambiguity tests, event-gap/backpressure tests, security tests and HTTP/WebSocket transport conformance before ACCEPTED.

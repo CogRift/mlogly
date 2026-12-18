@@ -12,6 +12,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.Locale;
 import java.util.Map;
@@ -25,7 +26,7 @@ public final class AgentHttpServer implements AutoCloseable {
     public static final String API_PREFIX = "/api/bootstrap/v0.1";
     public static final String AGENT_API_PATH = AgentApiV1.API_PATH;
     public static final String PROVIDER_ID = "com.cogrift.mlogly.agent";
-    public static final String PROVIDER_VERSION = "0.2.0";
+    public static final String PROVIDER_VERSION = "0.3.0";
     private static final int MAX_REQUEST_BYTES = 1_048_576;
 
     private final HttpServer server;
@@ -42,6 +43,11 @@ public final class AgentHttpServer implements AutoCloseable {
     }
 
     public AgentHttpServer(int port, String token, GameIdentity game, AgentTraceBuffer trace) throws IOException {
+        this(port, token, game, trace, null);
+    }
+
+    public AgentHttpServer(int port, String token, GameIdentity game, AgentTraceBuffer trace,
+                           Path operationJournalFile) throws IOException {
         if (port < 0 || port > 65535) throw new IllegalArgumentException("Port must be between 0 and 65535");
         if (token == null || token.isBlank()) throw new IllegalArgumentException("Bearer token must not be empty");
 
@@ -50,7 +56,7 @@ public final class AgentHttpServer implements AutoCloseable {
         AgentTraceBuffer sharedTrace = Objects.requireNonNull(trace, "trace");
         this.sessions = new AgentSessionStore();
         this.webSocketServer = new AgentWebSocketServer(token, sharedTrace, sessions);
-        this.agentApi = new AgentApiV1(game, sharedTrace, sessions, webSocketServer.url());
+        this.agentApi = new AgentApiV1(game, sharedTrace, sessions, webSocketServer.url(), operationJournalFile);
 
         // Explicit IPv4 loopback binding: the provider is never exposed on LAN interfaces.
         InetAddress loopback = InetAddress.getByName("127.0.0.1");

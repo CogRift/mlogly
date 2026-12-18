@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mlogly.dev/schema/agent-api/v1/event.schema.json",
+  "title": "Mlogly Agent API v1 WebSocket event envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "event", "payload", "sequence", "subscriptionId"],
+  "properties": {
+    "apiVersion": { "const": "1.0" },
+    "event": { "type": "string", "pattern": "^[a-z][A-Za-z0-9]*(\\.[a-z][A-Za-z0-9]*)+$" },
+    "payload": { "type": "object" },
+    "sequence": { "type": "integer", "minimum": 1 },
+    "subscriptionId": { "type": "string", "minLength": 1, "maxLength": 128 }
+  }
+}

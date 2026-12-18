@@ -6,7 +6,7 @@ plugins {
 }
 
 group = 'com.cogrift.mlogly'
-version = '0.2.0'
+version = '0.3.0'
 
 // Compile Java 17-compatible bytecode. The wrapper can run on JDK 17 or newer.
 
@@ -85,6 +85,7 @@ repositories {
 dependencies {
     // Official v160.5 game JAR is compile-only: the running game supplies these classes.
     compileOnly files(mindustryJar)
+    testImplementation files(mindustryJar)
     testRuntimeOnly files(mindustryJar)
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'

@@ -1,6 +1,7 @@
 package com.cogrift.mlogly.agent;
 
 import arc.Core;
+import arc.files.Fi;
 import mindustry.Vars;
 import mindustry.gen.Building;
 import mindustry.gen.Groups;
@@ -11,6 +12,8 @@ import mindustry.logic.LExecutor;
 import mindustry.logic.LStatement;
 import mindustry.logic.LStatements;
 import mindustry.logic.LVar;
+import mindustry.game.Schematic;
+import mindustry.game.Schematics;
 import mindustry.world.blocks.logic.LogicBlock;
 import mindustry.world.blocks.logic.MemoryBlock;
 
@@ -19,9 +22,15 @@ import com.cogrift.mlogly.GameIdentity;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -47,10 +56,12 @@ public final class AgentApiV1 {
     private static final int MAX_PAGE_SIZE = 200;
     private static final int MAX_TRACE_PAGE_SIZE = 1000;
     private static final int MAX_TIMEOUT_MS = 30_000;
+    private static final int MAX_SCHEMATIC_EXPORT_DIMENSION = Vars.maxSchematicSize;
+    private Schematics schematicCodec;
 
     private final GameIdentity game;
     private final AgentTraceBuffer trace;
-    private final AgentOperationStore operations = new AgentOperationStore();
+    private final AgentOperationStore operations;
     private final AgentSessionStore sessions;
     private final String webSocketUrl;
     // All reads/writes happen on the Mindustry application thread.
@@ -58,14 +69,20 @@ public final class AgentApiV1 {
     private volatile String commandSchemaHash = "unavailable";
 
     public AgentApiV1(GameIdentity game, AgentTraceBuffer trace) {
-        this(game, trace, new AgentSessionStore(), null);
+        this(game, trace, new AgentSessionStore(), null, null);
     }
 
     public AgentApiV1(GameIdentity game, AgentTraceBuffer trace, AgentSessionStore sessions, String webSocketUrl) {
+        this(game, trace, sessions, webSocketUrl, null);
+    }
+
+    public AgentApiV1(GameIdentity game, AgentTraceBuffer trace, AgentSessionStore sessions,
+                      String webSocketUrl, Path operationJournalFile) {
         this.game = game;
         this.trace = trace;
         this.sessions = sessions;
         this.webSocketUrl = webSocketUrl;
+        this.operations = new AgentOperationStore(operationJournalFile);
     }
 
     public Response handle(String body) {
@@ -111,6 +128,10 @@ public final class AgentApiV1 {
                 throw new ApiException("UNSUPPORTED_OP", "Unknown operation: " + operation, 404, false);
             }
 
+            if (operation.equals("schematics.inspectBase64") || operation.equals("schematics.importBase64")) {
+                validateSchematicBase64(payload);
+            }
+
             validateSession(operation, meta);
 
             boolean mutation = isMutation(operation, payload);
@@ -123,7 +144,14 @@ public final class AgentApiV1 {
                 }
 
                 String fingerprint = sha256(operation + "\n" + AgentJson.stringify(payload));
-                AgentOperationStore.Begin begin = operations.begin(idempotencyKey, requestId, operation, fingerprint);
+                AgentOperationStore.Begin begin;
+                try {
+                    begin = operations.begin(idempotencyKey, requestId, operation, fingerprint);
+                } catch (IllegalStateException unavailable) {
+                    throw new ApiException("IDEMPOTENCY_JOURNAL_UNAVAILABLE",
+                        "The mutation was not dispatched because its idempotency reservation could not be persisted",
+                        503, true, AgentJson.object("reason", safeMessage(unavailable)));
+                }
                 if (begin.conflict()) {
                     throw new ApiException("IDEMPOTENCY_CONFLICT",
                         "The idempotency key is already associated with a different operation or payload", 409, false);
@@ -240,11 +268,16 @@ public final class AgentApiV1 {
             case "memory.readBank" -> readMemory(payload, 512);
             case "memory.writeBank" -> writeMemory(payload, 512);
             case "objects.getState" -> objectState(payload);
+            case "objects.getSchema" -> objectSchema(payload);
             case "objects.setState" -> setObjectState(payload);
             case "debug.createSession" -> createDebugSession();
             case "debug.getState" -> debugState(payload);
             case "debug.getTrace" -> getTrace(payload);
             case "build.buildBlock" -> buildBlock(payload);
+            case "build.patchProgram" -> patchProgram(payload);
+            case "schematics.inspectBase64" -> inspectSchematicBase64(payload);
+            case "schematics.importBase64" -> importSchematicBase64(payload);
+            case "schematics.exportBase64" -> exportSchematicBase64(payload);
             default -> throw new ApiException("UNSUPPORTED_OP", "Unknown operation: " + operation, 404, false);
         };
     }
@@ -257,19 +290,29 @@ public final class AgentApiV1 {
             "processors.resume", "processors.restart", "processors.stop"));
         namespaces.put("commands", List.of("commands.listCommands", "commands.getCommandArgs", "commands.validateCommand"));
         namespaces.put("memory", List.of("memory.readCell", "memory.writeCell", "memory.readBank", "memory.writeBank"));
-        namespaces.put("objects", List.of("objects.getState", "objects.setState"));
+        namespaces.put("objects", List.of("objects.getState", "objects.getSchema", "objects.setState"));
         namespaces.put("debug", List.of("debug.createSession", "debug.getState", "debug.getTrace",
             "debug.subscribeTrace", "debug.subscribeState", "debug.unsubscribeTrace", "debug.unsubscribeState"));
-        namespaces.put("build", List.of("build.buildBlock"));
+        namespaces.put("build", List.of("build.buildBlock", "build.patchProgram"));
+        namespaces.put("schematics", List.of("schematics.inspectBase64", "schematics.importBase64", "schematics.exportBase64"));
 
         refreshCommandSchemaHash();
         return AgentJson.object(
             "supportedVersions", List.of(API_VERSION),
             "namespaces", namespaces,
+            "objectSchemaRevisions", ObjectPropertyCatalog.revisions(),
+            "modCommandSchemaApiVersion", 1,
             "transports", webSocketUrl == null ? List.of("http-json") : List.of("http-json", "websocket"),
             "limits", AgentJson.object(
                 "maxRequestBytes", 1_048_576,
                 "maxCodeChars", MAX_CODE_CHARS,
+                "maxProgramPatchEdits", ProgramPatchEngine.MAX_EDITS,
+                "maxProgramLines", ProgramPatchEngine.MAX_LINES,
+                "maxSchematicBase64Chars", SchematicBase64Support.MAX_BASE64_CHARS,
+                "maxSchematicDecompressedBytes", SchematicBase64Support.MAX_DECOMPRESSED_BYTES,
+                "maxSchematicTiles", SchematicBase64Support.MAX_TILES,
+                "maxSchematicImportDimension", SchematicBase64Support.MAX_DIMENSION,
+                "maxSchematicExportDimension", MAX_SCHEMATIC_EXPORT_DIMENSION,
                 "maxProcessorPageSize", MAX_PAGE_SIZE,
                 "maxTraceEvents", MAX_TRACE_PAGE_SIZE,
                 "maxWebSocketConnections", 16,
@@ -280,6 +323,8 @@ public final class AgentApiV1 {
             "processorKinds", List.of("micro-processor", "logic-processor", "hyper-processor", "world-processor"),
             "memoryCapacities", AgentJson.object("cell", 64, "bank", 512),
             "debugSessions", sessions.status(),
+            "operationJournal", operations.status(),
+            "traceHistory", trace.status(),
             "runtimeClock", AgentJson.object(
                 "symbol", "@second",
                 "kind", "simulation",
@@ -318,7 +363,10 @@ public final class AgentApiV1 {
                 "buildModifier", game.buildModifier(),
                 "commitHash", game.commitHash()
             ),
-            "schemaRevision", commandSchemaRevision()
+            "schemaRevision", commandSchemaRevision(),
+            "objectSchemaRevisions", ObjectPropertyCatalog.revisions(),
+            "operationJournal", operations.status(),
+            "traceHistory", trace.status()
         );
     }
 
@@ -341,8 +389,14 @@ public final class AgentApiV1 {
             ), errorValue("OPERATION_IN_PROGRESS", "The original mutation is still running", true,
                 AgentJson.object("operationId", operation.operationId())));
         }
-        if ("FAILED".equals(state)) {
+        if ("FAILED".equals(state) || "ABORTED".equals(state)) {
             Map<String, Object> previousError = operation.error();
+            if ("ABORTED".equals(state)) {
+                previousError = previousError == null ? AgentJson.object(
+                    "code", "PROVIDER_RESTARTED",
+                    "message", "The operation outcome is unknown after provider restart; it will not be re-executed.",
+                    "retryable", false) : previousError;
+            }
             return new Response(409, envelope(requestId, "error", null, previousError,
                 AgentJson.object("idempotencyReplay", true)));
         }
@@ -606,13 +660,19 @@ public final class AgentApiV1 {
         }
 
         for (String commandId : LAssembler.customParsers.keys()) {
-            discovered.putIfAbsent(commandId, AgentJson.object(
-                "commandId", commandId,
-                "source", "active-mod-parser",
-                "schemaAvailable", false,
-                "arguments", List.of(),
-                "schemaNote", "The custom parser does not expose a public argument schema"
-            ));
+            Map<String, Object> registeredSchema = CommandSchemaRegistry.describe(commandId);
+            if (registeredSchema != null) {
+                discovered.putIfAbsent(commandId, registeredSchema);
+            } else {
+                discovered.putIfAbsent(commandId, AgentJson.object(
+                    "commandId", commandId,
+                    "source", "active-mod-parser",
+                    "schemaAvailable", false,
+                    "schemaComplete", false,
+                    "arguments", List.of(),
+                    "schemaNote", "The parser owner has not registered a typed schema with CommandSchemaRegistry"
+                ));
+            }
         }
 
         List<Map<String, Object>> result = new ArrayList<>(discovered.values());
@@ -680,8 +740,10 @@ public final class AgentApiV1 {
         if (code.length() > MAX_CODE_CHARS) throw new ApiException("CODE_TOO_LARGE", "MLOG source exceeds maxCodeChars", 413, false);
 
         boolean privileged = false;
+        LogicBlock.LogicBuild processorContext = null;
         if (payload.get("processorId") != null) {
-            privileged = requireProcessor(payload).block.privileged;
+            processorContext = requireProcessor(payload);
+            privileged = processorContext.block.privileged;
         }
 
         Map<String, Object> validation = validateCode(code, privileged);
@@ -699,7 +761,34 @@ public final class AgentApiV1 {
         validation.put("effectClasses", List.of("unclassified"));
         validation.put("effectSchemaVersion", "mindustry-v160.5-unclassified");
         validation.put("estimatedCost", validation.get("instructionCount"));
-        validation.put("requiredCapabilities", privileged ? List.of("privileged-processor") : List.of("logic-processor"));
+        List<String> requiredCapabilities = privileged ? List.of("privileged-processor") : List.of("logic-processor");
+        validation.put("requiredCapabilities", requiredCapabilities);
+        if (command != null && "active-mod-parser".equals(command.get("source"))) {
+            boolean schemaAvailable = Boolean.TRUE.equals(command.get("schemaAvailable"));
+            validation.put("schemaAvailable", schemaAvailable);
+            validation.put("schemaComplete", Boolean.TRUE.equals(command.get("schemaComplete")));
+            if (schemaAvailable) {
+                @SuppressWarnings("unchecked")
+                List<String> declared = (List<String>) command.getOrDefault("requiredCapabilities", List.of());
+                requiredCapabilities = declared;
+                CommandSchemaRegistry.Validation semantic = CommandSchemaRegistry.validate(
+                    commandId, code,
+                    processorContext == null ? null : new CommandSchemaRegistry.ValidationContext(
+                        processorContext.id, processorKind((LogicBlock) processorContext.block),
+                        processorContext.block.privileged));
+                validation.put("semanticValidatorAvailable", semantic.validatorAvailable());
+                validation.put("semanticValidationComplete", semantic.validatorAvailable());
+                validation.put("semanticDiagnostics", semantic.diagnostics());
+                validation.put("requiredCapabilitiesKnown", true);
+                validation.put("requiredCapabilities", requiredCapabilities);
+                if (!semantic.diagnostics().isEmpty()) validation.put("valid", false);
+            } else {
+                validation.put("semanticValidatorAvailable", false);
+                validation.put("semanticValidationComplete", false);
+                validation.put("semanticDiagnostics", List.of());
+                validation.put("requiredCapabilitiesKnown", false);
+            }
+        }
         validation.put("schemaRevision", commandSchemaRevision());
         return validation;
     }
@@ -841,13 +930,30 @@ public final class AgentApiV1 {
         throw new ApiException("OBJECT_NOT_FOUND", "The requested exposed object is not available", 404, false);
     }
 
+    private Map<String, Object> objectSchema(Map<String, Object> payload) {
+        String objectType = optionalText(payload.get("objectType")).strip().toLowerCase(Locale.ROOT);
+        if (objectType.isEmpty() && payload.get("objectId") != null) {
+            Object object = findObject(requiredText(payload.get("objectId"), "objectId"));
+            if (object instanceof Building) objectType = "building";
+            else if (object instanceof Unit) objectType = "unit";
+            else throw new ApiException("OBJECT_NOT_FOUND",
+                "A live supported objectId or objectType is required", 404, false);
+        }
+        if (!objectType.equals("building") && !objectType.equals("unit")) {
+            throw new ApiException("INVALID_OBJECT_TYPE", "objectType must be building or unit", 400, false);
+        }
+        return new LinkedHashMap<>(ObjectPropertyCatalog.schema(objectType));
+    }
+
     private Map<String, Object> setObjectState(Map<String, Object> payload) {
         Object object = findObject(requiredText(payload.get("objectId"), "objectId"));
         if (!(object instanceof Building building) || !building.isValid()) {
             throw new ApiException("OBJECT_NOT_FOUND", "Only a live Building object can be changed", 404, false);
         }
         String property = requiredText(payload.get("property"), "property");
-        if (!property.equals("enabled")) throw new ApiException("READ_ONLY_FIELD", "Only Building.enabled is writable in this provider revision", 403, false);
+        if (!ObjectPropertyCatalog.isWritable("building", property)) {
+            throw new ApiException("READ_ONLY_FIELD", "The selected property is not writable in the active object schema", 403, false);
+        }
         String expectedRevision = requiredText(payload.get("expectedRevision"), "expectedRevision");
         String actualRevision = String.valueOf(buildingState(building).get("revision"));
         if (!expectedRevision.equals(actualRevision)) {
@@ -880,6 +986,8 @@ public final class AgentApiV1 {
             "maxHealth", building.maxHealth,
             "enabled", building.enabled
         );
+        base.put("properties", ObjectPropertyCatalog.values(building));
+        base.put("schemaRevision", ObjectPropertyCatalog.schemaRevision("building"));
         base.put("revision", sha256(AgentJson.stringify(base)).substring(0, 16));
         return base;
     }
@@ -895,6 +1003,8 @@ public final class AgentApiV1 {
             "health", unit.health,
             "rotation", unit.rotation
         );
+        base.put("properties", ObjectPropertyCatalog.values(unit));
+        base.put("schemaRevision", ObjectPropertyCatalog.schemaRevision("unit"));
         base.put("revision", sha256(AgentJson.stringify(base)).substring(0, 16));
         return base;
     }
@@ -1010,6 +1120,316 @@ public final class AgentApiV1 {
         );
     }
 
+    private Map<String, Object> patchProgram(Map<String, Object> payload) {
+        LogicBlock.LogicBuild processor = requireProcessor(payload);
+        String currentCode = processor.code == null ? "" : processor.code;
+        String currentRevision = sha256(currentCode);
+        String expectedRevision = requiredText(payload.get("expectedProgramRevision"), "expectedProgramRevision");
+        if (!currentRevision.equals(expectedRevision)) {
+            throw new ApiException("STALE_PROGRAM_REVISION",
+                "Processor program changed since it was read", 409, false,
+                AgentJson.object("expectedProgramRevision", expectedRevision,
+                    "actualProgramRevision", currentRevision));
+        }
+        if (payload.containsKey("commit") && !(payload.get("commit") instanceof Boolean)) {
+            throw new ApiException("INVALID_REQUEST", "commit must be a boolean", 400, false);
+        }
+        boolean commit = payload.get("commit") instanceof Boolean enabled && enabled;
+        Object editsValue = payload.get("edits");
+        if (!(editsValue instanceof List<?> rawEdits)) {
+            throw new ApiException("INVALID_PATCH", "edits must be an array", 400, false);
+        }
+
+        List<ProgramPatchEngine.Edit> edits = new ArrayList<>(rawEdits.size());
+        try {
+            for (int i = 0; i < rawEdits.size(); i++) {
+                Object raw = rawEdits.get(i);
+                if (!(raw instanceof Map<?, ?> edit)) {
+                    throw new IllegalArgumentException("edits[" + i + "] must be an object");
+                }
+                Object insert = edit.get("insertText");
+                if (!(insert instanceof String insertText)) {
+                    throw new IllegalArgumentException("edits[" + i + "].insertText must be a string");
+                }
+                int startLine = requiredInt(edit.get("startLine"), "edits[" + i + "].startLine");
+                int deleteLineCount = requiredInt(edit.get("deleteLineCount"), "edits[" + i + "].deleteLineCount");
+                edits.add(new ProgramPatchEngine.Edit(startLine, deleteLineCount, insertText));
+            }
+        } catch (IllegalArgumentException invalid) {
+            throw new ApiException("INVALID_PATCH", invalid.getMessage(), 400, false);
+        }
+
+        ProgramPatchEngine.Result patch;
+        try {
+            patch = ProgramPatchEngine.apply(currentCode, edits);
+        } catch (IllegalArgumentException invalid) {
+            throw new ApiException("INVALID_PATCH", invalid.getMessage(), 400, false);
+        }
+        if (patch.source().length() > MAX_CODE_CHARS) {
+            throw new ApiException("CODE_TOO_LARGE", "Patched MLOG source exceeds maxCodeChars", 413, false);
+        }
+
+        Map<String, Object> validation = validateCode(patch.source(), processor.block.privileged);
+        if (!Boolean.TRUE.equals(validation.get("valid"))) {
+            return AgentJson.object(
+                "accepted", false,
+                "committed", false,
+                "processorId", processor.id,
+                "previousProgramRevision", currentRevision,
+                "programRevision", sha256(patch.source()),
+                "originalLineCount", patch.originalLineCount(),
+                "resultingLineCount", patch.resultingLineCount(),
+                "insertedLineCount", patch.insertedLineCount(),
+                "deletedLineCount", patch.deletedLineCount(),
+                "instructionCount", validation.get("instructionCount"),
+                "diagnostics", validation.get("diagnostics")
+            );
+        }
+
+        if (commit && patch.changed()) {
+            processor.updateCode(patch.source());
+        }
+        String finalCode = commit ? processor.code : patch.source();
+        return AgentJson.object(
+            "accepted", true,
+            "committed", commit && patch.changed(),
+            "changed", patch.changed(),
+            "processorId", processor.id,
+            "previousProgramRevision", currentRevision,
+            "programRevision", sha256(finalCode),
+            "originalLineCount", patch.originalLineCount(),
+            "resultingLineCount", patch.resultingLineCount(),
+            "insertedLineCount", patch.insertedLineCount(),
+            "deletedLineCount", patch.deletedLineCount(),
+            "instructionCount", validation.get("instructionCount"),
+            "diagnostics", validation.get("diagnostics")
+        );
+    }
+
+    private Map<String, Object> inspectSchematicBase64(Map<String, Object> payload) {
+        Schematic schematic = decodeSchematic(payload);
+        Map<String, Object> result = new LinkedHashMap<>(SchematicBase64Support.metadata(schematic));
+        result.put("valid", true);
+        result.put("committed", false);
+        result.put("base64Sha256", SchematicBase64Support.sha256(
+            SchematicBase64Support.validateEncoded(requiredText(payload.get("base64"), "base64"))));
+        return result;
+    }
+
+    private Map<String, Object> importSchematicBase64(Map<String, Object> payload) {
+        Schematic schematic = decodeSchematic(payload);
+        if (payload.containsKey("name") && !(payload.get("name") instanceof String)) {
+            throw new ApiException("INVALID_SCHEMATIC_NAME", "name must be a string", 400, false);
+        }
+        if (payload.containsKey("commit") && !(payload.get("commit") instanceof Boolean)) {
+            throw new ApiException("INVALID_REQUEST", "commit must be a boolean", 400, false);
+        }
+        String requestedName = optionalText(payload.get("name")).strip();
+        if (!requestedName.isEmpty()) {
+            if (requestedName.length() > 100 || requestedName.chars().anyMatch(Character::isISOControl)) {
+                throw new ApiException("INVALID_SCHEMATIC_NAME",
+                    "Schematic name must be at most 100 characters and contain no control characters", 400, false);
+            }
+            schematic.tags.put("name", requestedName);
+        }
+
+        boolean commit = payload.get("commit") instanceof Boolean enabled && enabled;
+        Map<String, Object> result = new LinkedHashMap<>(SchematicBase64Support.metadata(schematic));
+        result.put("accepted", true);
+        result.put("committed", false);
+        result.put("base64Sha256", SchematicBase64Support.sha256(
+            SchematicBase64Support.validateEncoded(requiredText(payload.get("base64"), "base64"))));
+
+        if (commit) {
+            String libraryFile;
+            if (!Vars.headless && Vars.schematics != null) {
+                Vars.schematics.add(schematic);
+                if (schematic.file == null || !schematic.file.exists()) {
+                    throw new ApiException("SCHEMATIC_IMPORT_FAILED",
+                        "Mindustry did not persist the imported schematic to its library", 500, true);
+                }
+                libraryFile = schematic.file.name();
+            } else {
+                libraryFile = persistHeadlessSchematic(
+                    SchematicBase64Support.validateEncoded(requiredText(payload.get("base64"), "base64")),
+                    schematic.name());
+            }
+            result.put("committed", true);
+            result.put("libraryFile", libraryFile);
+            result.put("storage", "mindustry-schematic-directory");
+        }
+        return result;
+    }
+
+    private Map<String, Object> exportSchematicBase64(Map<String, Object> payload) {
+        if (payload.containsKey("libraryFile") && !(payload.get("libraryFile") instanceof String)) {
+            throw new ApiException("INVALID_SCHEMATIC_LIBRARY_FILE", "libraryFile must be a string", 400, false);
+        }
+        String libraryFile = optionalText(payload.get("libraryFile")).strip();
+        if (!libraryFile.isEmpty() && (payload.containsKey("x") || payload.containsKey("y")
+            || payload.containsKey("x2") || payload.containsKey("y2"))) {
+            throw new ApiException("INVALID_SCHEMATIC_SELECTION",
+                "Use either libraryFile or world-selection coordinates, not both", 400, false);
+        }
+        Schematic schematic;
+        String source;
+        if (!libraryFile.isEmpty()) {
+            schematic = readSchematicFromLibrary(libraryFile);
+            source = "library";
+        } else {
+            schematic = createSchematicFromWorldSelection(payload);
+            source = "world-selection";
+        }
+
+        Schematics codec = schematicCodec();
+        String base64 = codec.writeBase64(schematic);
+        Map<String, Object> result = new LinkedHashMap<>(SchematicBase64Support.metadata(schematic));
+        result.put("base64", base64);
+        result.put("base64Length", base64.length());
+        result.put("base64Sha256", SchematicBase64Support.sha256(base64));
+        result.put("format", "mindustry-msch-base64");
+        result.put("source", source);
+        if (!libraryFile.isEmpty()) result.put("libraryFile", libraryFile);
+        return result;
+    }
+
+    private Schematic createSchematicFromWorldSelection(Map<String, Object> payload) {
+        if (Vars.world == null) {
+            throw new ApiException("WORLD_UNAVAILABLE", "Mindustry world is not initialized", 503, true);
+        }
+        if (!Vars.headless && Vars.player == null) {
+            throw new ApiException("WORLD_NOT_READY", "A playable world is required for schematic export", 409, false);
+        }
+
+        int x = requiredInt(payload.get("x"), "x");
+        int y = requiredInt(payload.get("y"), "y");
+        int x2 = requiredInt(payload.get("x2"), "x2");
+        int y2 = requiredInt(payload.get("y2"), "y2");
+        if (x < 0 || y < 0 || x2 < x || y2 < y || x2 > Short.MAX_VALUE || y2 > Short.MAX_VALUE) {
+            throw new ApiException("INVALID_SCHEMATIC_SELECTION",
+                "Selection coordinates must be non-negative, ordered and fit Mindustry's signed 16-bit coordinate space", 400, false);
+        }
+        long width = (long) x2 - x + 1L;
+        long height = (long) y2 - y + 1L;
+        if (width > MAX_SCHEMATIC_EXPORT_DIMENSION || height > MAX_SCHEMATIC_EXPORT_DIMENSION) {
+            throw new ApiException("SCHEMATIC_SELECTION_TOO_LARGE",
+                "Selection exceeds Mindustry's current maxSchematicSize", 413, false,
+                AgentJson.object("maxDimension", MAX_SCHEMATIC_EXPORT_DIMENSION,
+                    "requestedWidth", width, "requestedHeight", height));
+        }
+        if (Vars.world.width() > 0 && Vars.world.height() > 0
+            && (x2 >= Vars.world.width() || y2 >= Vars.world.height())) {
+            throw new ApiException("SCHEMATIC_SELECTION_OUT_OF_BOUNDS",
+                "Selection extends beyond the active world", 400, false,
+                AgentJson.object("worldWidth", Vars.world.width(), "worldHeight", Vars.world.height()));
+        }
+        return schematicCodec().create(x, y, x2, y2);
+    }
+
+    private Schematic readSchematicFromLibrary(String fileName) {
+        if (Vars.schematicDirectory == null) {
+            throw new ApiException("SCHEMATIC_LIBRARY_UNAVAILABLE",
+                "Mindustry schematic directory is not initialized", 503, false);
+        }
+        if (fileName.length() > 180 || fileName.indexOf('/') >= 0 || fileName.indexOf('\\') >= 0
+            || !fileName.endsWith(".msch") || fileName.chars().anyMatch(Character::isISOControl)) {
+            throw new ApiException("INVALID_SCHEMATIC_LIBRARY_FILE",
+                "libraryFile must be a plain .msch filename, not a path", 400, false);
+        }
+        try {
+            Path directory = Path.of(Vars.schematicDirectory.absolutePath()).toAbsolutePath().normalize();
+            Path candidate = directory.resolve(fileName).normalize();
+            if (!directory.equals(candidate.getParent()) || Files.isSymbolicLink(candidate)
+                || !Files.isRegularFile(candidate)) {
+                throw new ApiException("SCHEMATIC_NOT_FOUND",
+                    "The requested schematic file does not exist in Mindustry's schematic directory", 404, false);
+            }
+            return Schematics.read(new Fi(candidate.toFile()));
+        } catch (ApiException known) {
+            throw known;
+        } catch (Exception failure) {
+            throw new ApiException("SCHEMATIC_READ_FAILED",
+                "Mindustry could not read the requested .msch file: " + safeMessage(failure), 400, false);
+        }
+    }
+
+    private String persistHeadlessSchematic(String encoded, String schematicName) {
+        if (Vars.schematicDirectory == null) {
+            throw new ApiException("SCHEMATIC_LIBRARY_UNAVAILABLE",
+                "Mindustry schematic directory is not initialized", 503, false);
+        }
+        try {
+            Path directory = Path.of(Vars.schematicDirectory.absolutePath());
+            Files.createDirectories(directory);
+            String slug = schematicName == null ? "" : schematicName.toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9_-]+", "-").replaceAll("^-+|-+$", "");
+            if (slug.isBlank()) slug = "schematic";
+            if (slug.length() > 48) slug = slug.substring(0, 48);
+            String digest = SchematicBase64Support.sha256(encoded);
+            String fileName = "mlogly-" + slug + "-" + digest + ".msch";
+            Path destination = directory.resolve(fileName);
+            byte[] bytes = java.util.Base64.getDecoder().decode(encoded);
+
+            if (Files.exists(destination)) {
+                if (!Arrays.equals(Files.readAllBytes(destination), bytes)) {
+                    throw new ApiException("SCHEMATIC_IMPORT_CONFLICT",
+                        "A different schematic already uses the generated library filename", 409, false);
+                }
+                return fileName;
+            }
+
+            Path temporary = Files.createTempFile(directory, ".mlogly-schematic-", ".tmp");
+            try {
+                Files.write(temporary, bytes);
+                try {
+                    Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException unsupported) {
+                    Files.move(temporary, destination);
+                } catch (java.nio.file.FileAlreadyExistsException raced) {
+                    if (!Arrays.equals(Files.readAllBytes(destination), bytes)) throw raced;
+                }
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
+            if (!Files.isRegularFile(destination) || Files.size(destination) != bytes.length) {
+                throw new IOException("Atomic schematic save did not produce the expected file");
+            }
+            return fileName;
+        } catch (ApiException known) {
+            throw known;
+        } catch (Exception failure) {
+            throw new ApiException("SCHEMATIC_IMPORT_FAILED",
+                "Could not atomically save schematic to the Mindustry library: " + safeMessage(failure), 500, true);
+        }
+    }
+
+    private Schematic decodeSchematic(Map<String, Object> payload) {
+        String encoded = SchematicBase64Support.validateEncoded(
+            requiredText(payload.get("base64"), "base64"));
+        try {
+            Schematic schematic = Schematics.readBase64(encoded);
+            SchematicBase64Support.metadata(schematic);
+            return schematic;
+        } catch (Exception invalid) {
+            throw new ApiException("INVALID_SCHEMATIC_BASE64",
+                "Mindustry rejected the schematic payload: " + safeMessage(invalid), 400, false);
+        }
+    }
+
+    private Schematics schematicCodec() {
+        if (Vars.schematics != null) return Vars.schematics;
+        if (schematicCodec == null) schematicCodec = new Schematics();
+        return schematicCodec;
+    }
+
+    private static void validateSchematicBase64(Map<String, Object> payload) {
+        try {
+            SchematicBase64Support.validateEncoded(requiredText(payload.get("base64"), "base64"));
+        } catch (IllegalArgumentException invalid) {
+            throw new ApiException("INVALID_SCHEMATIC_BASE64", invalid.getMessage(), 400, false);
+        }
+    }
+
     private static boolean supportedOperation(String operation) {
         return Set.of(
             "core.ping", "core.getCapabilities", "core.getVersion", "core.getOperationStatus",
@@ -1018,9 +1438,10 @@ public final class AgentApiV1 {
             "processors.pause", "processors.resume", "processors.restart", "processors.stop",
             "commands.listCommands", "commands.getCommandArgs", "commands.validateCommand",
             "memory.readCell", "memory.writeCell", "memory.readBank", "memory.writeBank",
-            "objects.getState", "objects.setState",
+            "objects.getState", "objects.getSchema", "objects.setState",
             "debug.createSession", "debug.getState", "debug.getTrace",
-            "build.buildBlock"
+            "build.buildBlock", "build.patchProgram",
+            "schematics.inspectBase64", "schematics.importBase64", "schematics.exportBase64"
         ).contains(operation);
     }
 
@@ -1028,7 +1449,8 @@ public final class AgentApiV1 {
         return switch (operation) {
             case "processors.setVar", "processors.pause", "processors.resume", "processors.restart", "processors.stop",
                  "memory.writeCell", "memory.writeBank", "objects.setState" -> true;
-            case "build.buildBlock" -> payload.get("commit") instanceof Boolean commit && commit;
+            case "build.buildBlock", "build.patchProgram", "schematics.importBase64" ->
+                payload.get("commit") instanceof Boolean commit && commit;
             default -> false;
         };
     }

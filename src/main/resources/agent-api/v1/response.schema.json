@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mlogly.dev/schema/agent-api/v1/response.schema.json",
+  "title": "Mlogly Agent API v1 response envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "requestId", "status", "payload", "error", "meta"],
+  "properties": {
+    "apiVersion": { "const": "1.0" },
+    "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "status": { "enum": ["ok", "error"] },
+    "payload": { "type": ["object", "null"] },
+    "error": {
+      "type": ["object", "null"],
+      "required": ["code", "message", "retryable"],
+      "properties": {
+        "code": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "retryable": { "type": "boolean" },
+        "details": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
+    "meta": { "type": "object", "additionalProperties": true }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "const": "ok" } } },
+      "then": { "properties": { "payload": { "type": "object" }, "error": { "type": "null" } } }
+    },
+    {
+      "if": { "properties": { "status": { "const": "error" } } },
+      "then": { "properties": { "payload": { "type": "null" }, "error": { "type": "object" } } }
+    }
+  ]
+}

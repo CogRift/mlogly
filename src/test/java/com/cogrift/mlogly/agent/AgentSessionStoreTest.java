@@ -8,7 +8,7 @@ class AgentSessionStoreTest {
     @Test
     void createsBoundedSessionMetadataAndRequiresKnownSession() {
         AgentSessionStore store = new AgentSessionStore();
-        AgentSessionStore.Session session = store.create("Mindustry v8 build 160.5", "0.2.0");
+        AgentSessionStore.Session session = store.create("Mindustry v8 build 160.5", "0.3.0");
 
         assertEquals("Mindustry v8 build 160.5", session.gameVersion());
         assertTrue(session.expiresAt() > session.createdAt());

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mlogly.dev/schema/agent-api/v1/request.schema.json",
+  "title": "Mlogly Agent API v1 request envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "requestId", "op", "payload", "meta"],
+  "properties": {
+    "apiVersion": { "const": "1.0" },
+    "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "op": { "type": "string", "pattern": "^[a-z][A-Za-z0-9]*\\.[A-Za-z][A-Za-z0-9]*$" },
+    "payload": { "type": "object" },
+    "meta": {
+      "type": "object",
+      "properties": {
+        "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 30000 },
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "expectedRevision": { "type": "string", "maxLength": 128 }
+      },
+      "additionalProperties": true
+    }
+  }
+}
